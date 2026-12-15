@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Fire Crew - 4 player firefighting co-op</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#14161c;color:#eee;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  canvas{background:#000;image-rendering:auto;border-radius:8px;box-shadow:0 10px 40px #0008;touch-action:none}
+  .panel{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 30%,#3a1d10dd,#0d0e12f2);z-index:5}
+  .card{width:min(440px,92vw);background:#1e2129;border:1px solid #333a48;border-radius:14px;padding:26px 24px;box-shadow:0 20px 60px #000a}
+  h1{margin:0 0 4px;font-size:34px;letter-spacing:1px;color:#ff8a3d}
+  h1 span{color:#5fb4ff}
+  .sub{color:#9aa3b5;margin:0 0 18px;font-size:14px}
+  label{display:block;font-size:12px;color:#9aa3b5;margin:12px 0 4px;text-transform:uppercase;letter-spacing:.5px}
+  input{width:100%;padding:11px 12px;border-radius:8px;border:1px solid #3a4152;background:#12141a;color:#fff;font-size:16px}
+  button{width:100%;margin-top:10px;padding:12px;border:0;border-radius:8px;font-size:16px;font-weight:600;cursor:pointer;background:#2c3240;color:#fff}
+  button:hover{filter:brightness(1.15)}
+  button.main{background:#ff6a2b}
+  button.blue{background:#2f7de1}
+  .row{display:flex;gap:8px}.row>*{flex:1}
+  .help{font-size:13px;color:#9aa3b5;line-height:1.5;margin-top:16px;border-top:1px solid #2c3240;padding-top:12px}
+  .help b{color:#ddd}
+  #msg{color:#ffb86b;font-size:14px;min-height:18px;margin-top:10px}
+  #code{font-size:44px;font-weight:800;letter-spacing:8px;text-align:center;color:#ffd23f;margin:6px 0}
+  #plist{list-style:none;padding:0;margin:10px 0}
+  #plist li{padding:8px 10px;border-radius:8px;background:#12141a;margin:5px 0;display:flex;align-items:center;gap:10px}
+  #plist i{width:14px;height:14px;border-radius:50%;display:inline-block}
+  .hide{display:none!important}
+  #touch{position:fixed;inset:0;pointer-events:none;z-index:3}
+  #stick{position:absolute;width:110px;height:110px;border-radius:50%;border:2px solid #fff5;background:#fff1;display:none}
+  #knob{position:absolute;left:35px;top:35px;width:40px;height:40px;border-radius:50%;background:#fff6}
+  #sprayBtn{position:absolute;right:28px;bottom:36px;width:96px;height:96px;border-radius:50%;background:#2f7de1cc;border:3px solid #9cd0ff;color:#fff;font-weight:800;display:flex;align-items:center;justify-content:center;pointer-events:auto;user-select:none;-webkit-user-select:none}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="960" height="640"></canvas></div>
+
+<div id="touch" class="hide"><div id="stick"><div id="knob"></div></div><div id="sprayBtn">WATER</div></div>
+
+<div id="menu" class="panel">
+  <div class="card">
+    <h1>FIRE <span>CREW</span></h1>
+    <p class="sub">Co-op firefighting for 1 to 4 players. Put out every fire and carry everyone out.</p>
+    <label>Your name</label>
+    <input id="name" maxlength="12" placeholder="Firefighter">
+    <button class="main" id="btnHost">Create online room</button>
+    <label>Join a friend's room</label>
+    <div class="row"><input id="joinCode" maxlength="4" placeholder="CODE" style="text-transform:uppercase"><button class="blue" id="btnJoin" style="margin-top:0">Join</button></div>
+    <div class="row"><button id="btnSolo">Play solo</button><button id="btnLocal2">2 players, 1 keyboard</button></div>
+    <div id="msg"></div>
+    <div class="help">
+      <b>Move:</b> WASD or arrow keys &nbsp; <b>Water:</b> Space (hold)<br>
+      Walk into a person to pick them up, then bring them to the green <b>EXIT</b>.<br>
+      Refill your tank at red <b>hydrants</b>. Stand next to a downed teammate to revive them.<br>
+      2 players on 1 keyboard: P1 = WASD + Space, P2 = Arrows + Enter.
+    </div>
+  </div>
+</div>
+
+<div id="lobby" class="panel hide">
+  <div class="card">
+    <h1>FIRE <span>CREW</span></h1>
+    <p class="sub" id="lobbySub">Send this code to your friends:</p>
+    <div id="code">....</div>
+    <ul id="plist"></ul>
+    <button class="main" id="btnStart">Start game</button>
+    <div id="lobbyMsg" style="color:#9aa3b5;font-size:14px;margin-top:10px"></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+const T = 32, W = 30, H = 20;
+const COLORS = ['#ff5a5a', '#4da3ff', '#ffd23f', '#5ee07a'];
+const PREFIX = 'firecrew-game-v1-';
+
+// # wall  . floor  E exit  S spawn (inside exit)  H hydrant  C person  F fire start
+const RAW_MAPS = [
+[
+"##############################",
+"#EEEE#.......#.......#.......#",
+"#ESSE#...C...#...F...#...C...#",
+"#ESSE#.......#.......#.......#",
+"#EEEE#.......#.......#.......#",
+"#H...........................#",
+"#....#.......#.......#.......#",
+"#....####.####.#######.#######",
+"#............................#",
+"#............................#",
+"#H...####.#######.####.#######",
+"#....#.......#.......#.......#",
+"#....#...F...#...C...#...F...#",
+"#....#.......#.......#.......#",
+"#....#.......#.......#.......#",
+"#....#.......#.......#.......#",
+"#....#...C...#...F...#.......#",
+"#....#.......#.......#...H...#",
+"#....#.......#.......#.......#",
+"##############################"],
+[
+"##############################",
+"#.....#.....#......#....C....#",
+"#..C..#..F..#..C...#.........#",
+"#.....#.....#......#....F....#",
+"###.#####.#####.####...#######",
+"#............................#",
+"#H...........................#",
+"###.#####.######.####.#####..#",
+"#.....#.......#.....#.....#..#",
+"#..F..#...C...#..F..#..C..#..#",
+"#.....#.......#.....#.....#.H#",
+"#.....#.......#.....#.....#..#",
+"###.#####.######.####.#####..#",
+"#............................#",
+"#...........................H#",
+"######.#######.###.#######..##",
+"#EEEE#.....#.....#.....#.....#",
+"#ESSE......#..F..#..C.......F#",
+"#EEEE#.....#.....#...........#",
+"##############################"],
+[
+"##############################",
+"#............................#",
+"#.##.##.##..C.##.##.##..F....#",
+"#.##.##.##....##.##.##.......#",
+"#........F...........C.......#",
+"#.##.##.##....##.##.##.##.##.#",
+"#.##.##.##.F..##.##.##.##.##.#",
+"#H...........................#",
+"#############.....############",
+"#EEEE#.......................#",
+"#ESSE#...F.......C......F....#",
+"#ESSE........................#",
+"#EEEE#.......##.##.##........#",
+"#H...#..C....##.##.##....C..H#",
+"#....#...........F...........#",
+"#....#.##.##.........##.##...#",
+"#....#.##.##....F....##.##...#",
+"#..........................C.#",
+"#...H........................#",
+"##############################"]
+];
+const MAPS = RAW_MAPS.map(m => m.map(r => (r + '#'.repeat(W)).slice(0, W)));
+
+const isSolid = (m, tx, ty) => tx < 0 || ty < 0 || tx >= W || ty >= H || m[ty][tx] === '#';
+const isBurnable = (m, tx, ty) => { const c = m[ty][tx]; return c !== '#' && c !== 'E' && c !== 'S' && c !== 'H'; };
+const isExit = c => c === 'E' || c === 'S';
+
+// ================= SIMULATION (runs on host / local) =================
+let G = null;
+function newGame() { G = { lvl: 0, status: 'lobby', players: [], score: 0, fireCount: 0, endT: 0, time: 0 }; }
+
+function addPlayer(id, name) {
+  if (G.players.length >= 4) return false;
+  const used = G.players.map(p => p.ci);
+  const ci = [0, 1, 2, 3].find(c => !used.includes(c));
+  const p = { id, name: (name || 'Player').slice(0, 12), ci, x: 0, y: 0, fx: 1, fy: 0, hp: 100, water: 100,
+    down: false, carry: -1, spray: false, rev: 0, in: { dx: 0, dy: 0, s: false } };
+  G.players.push(p);
+  if (G.status !== 'lobby') spawnAt(p, G.players.length - 1);
+  return true;
+}
+function removePlayer(id) {
+  const i = G.players.findIndex(p => p.id === id);
+  if (i < 0) return;
+  const p = G.players[i];
+  if (p.carry >= 0 && G.civs) G.civs[p.carry].st = 0;
+  G.players.splice(i, 1);
+}
+function spawnAt(p, k) { const s = G.spawns[k % G.spawns.length]; p.x = s[0] * T + 16; p.y = s[1] * T + 16; }
+
+function loadLevel(i) {
+  G.lvl = i;
+  const m = MAPS[i % MAPS.length];
+  G.map = m;
+  G.fire = new Float32Array(W * H);
+  G.wet = new Float32Array(W * H);
+  G.civs = []; G.spawns = []; G.hyd = [];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const c = m[y][x];
+    if (c === 'S') G.spawns.push([x, y]);
+    else if (c === 'H') G.hyd.push([x, y]);
+    else if (c === 'C') G.civs.push({ x: x * T + 16, y: y * T + 16, hp: 100, st: 0 }); // st: 0 trapped, 1 carried, 2 saved, 3 lost
+    else if (c === 'F') {
+      for (let yy = y - 1; yy <= y + 1; yy++) for (let xx = x - 1; xx <= x + 1; xx++)
+        if (!isSolid(m, xx, yy) && isBurnable(m, xx, yy)) G.fire[yy * W + xx] = 0.5 + Math.random() * 0.5;
+    }
+  }
+  G.diff = 1 + 0.35 * Math.floor(i / MAPS.length) + 0.12 * (i % MAPS.length);
+  G.time = 0; G.endT = 0; G.status = 'play'; G.msg = '';
+  G.players.forEach((p, k) => { spawnAt(p, k); Object.assign(p, { hp: 100, water: 100, down: false, carry: -1, rev: 0 }); });
+}
+
+function hitsWall(x, y, r) {
+  const m = G.map;
+  return isSolid(m, Math.floor((x - r) / T), Math.floor((y - r) / T)) || isSolid(m, Math.floor((x + r) / T), Math.floor((y - r) / T)) ||
+         isSolid(m, Math.floor((x - r) / T), Math.floor((y + r) / T)) || isSolid(m, Math.floor((x + r) / T), Math.floor((y + r) / T));
+}
+function move(o, dx, dy) {
+  o.x += dx; if (hitsWall(o.x, o.y, 10)) o.x -= dx;
+  o.y += dy; if (hitsWall(o.x, o.y, 10)) o.y -= dy;
+}
+const tileIdx = (x, y) => Math.floor(y / T) * W + Math.floor(x / T);
+
+function spray(p, dt) {
+  const hit = new Set(), px = -p.fy, py = p.fx;
+  for (const off of [-14, -7, 0, 7, 14]) {
+    for (let d = 10; d <= 125; d += 7) {
+      const s = off * (d / 80);
+      const x = p.x + p.fx * d + px * s, y = p.y + p.fy * d + py * s;
+      const tx = Math.floor(x / T), ty = Math.floor(y / T);
+      if (isSolid(G.map, tx, ty)) break;
+      hit.add(ty * W + tx);
+    }
+  }
+  for (const i of hit) {
+    if (G.fire[i] > 0) { G.fire[i] -= 1.7 * dt; if (G.fire[i] < 0) G.fire[i] = 0; }
+    G.wet[i] = Math.max(G.wet[i], 5);
+  }
+}
+
+function step(dt) {
+  if (G.status === 'lobby') return;
+  if (G.status !== 'play') {
+    G.endT += dt;
+    if (G.status === 'won' && G.endT > 5) loadLevel(G.lvl + 1);
+    return;
+  }
+  G.time += dt;
+  const F = G.fire, WT = G.wet, m = G.map;
+
+  for (const p of G.players) {
+    p.spray = false;
+    if (p.down) continue;
+    const inp = p.in || {};
+    let dx = +inp.dx || 0, dy = +inp.dy || 0;
+    const l = Math.hypot(dx, dy);
+    if (l > 0.15) {
+      dx /= l; dy /= l; p.fx = dx; p.fy = dy;
+      const sp = (p.carry >= 0 ? 105 : 145) * Math.min(1, l) * dt;
+      move(p, dx * sp, dy * sp);
+    }
+    if (inp.s && p.water > 0) { p.spray = true; p.water = Math.max(0, p.water - 16 * dt); spray(p, dt); }
+    for (const h of G.hyd) if (Math.hypot(p.x - (h[0] * T + 16), p.y - (h[1] * T + 16)) < 46) p.water = Math.min(100, p.water + 70 * dt);
+    const f = F[tileIdx(p.x, p.y)];
+    if (f > 0) p.hp -= 28 * f * dt; else p.hp = Math.min(100, p.hp + 5 * dt);
+    if (p.hp <= 0) {
+      p.hp = 0; p.down = true; p.rev = 0;
+      if (p.carry >= 0) { G.civs[p.carry].st = 0; p.carry = -1; }
+      continue;
+    }
+    if (p.carry < 0) {
+      for (let i = 0; i < G.civs.length; i++) {
+        const c = G.civs[i];
+        if (c.st === 0 && Math.hypot(c.x - p.x, c.y - p.y) < 24) { c.st = 1; p.carry = i; break; }
+      }
+    }
+    if (p.carry >= 0) {
+      const c = G.civs[p.carry];
+      c.x = p.x; c.y = p.y;
+      if (isExit(m[Math.floor(p.y / T)][Math.floor(p.x / T)])) { c.st = 2; p.carry = -1; G.score += 100; }
+    }
+  }
+  // revive
+  for (const p of G.players) {
+    if (!p.down) continue;
+    const helper = G.players.some(q => q !== p && !q.down && Math.hypot(q.x - p.x, q.y - p.y) < 32);
+    if (helper) { p.rev += dt; if (p.rev >= 2.5) { p.down = false; p.hp = 50; p.rev = 0; } }
+    else p.rev = Math.max(0, p.rev - dt);
+  }
+  // people in danger
+  G.civs.forEach((c, i) => {
+    if (c.st > 1) return;
+    const tx = Math.floor(c.x / T), ty = Math.floor(c.y / T);
+    let f = F[ty * W + tx];
+    if (c.st === 0) for (const [ox, oy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = tx + ox, ny = ty + oy;
+      if (!isSolid(m, nx, ny)) f = Math.max(f, F[ny * W + nx] * 0.6);
+    }
+    c.hp -= (c.st === 1 ? 4 : 7) * f * dt;
+    if (c.hp <= 0) {
+      c.hp = 0; c.st = 3;
+      for (const p of G.players) if (p.carry === i) p.carry = -1;
+    }
+  });
+  // fire
+  const n = Math.max(1, G.players.length);
+  const spread = 0.12 * G.diff * (0.55 + 0.15 * n);
+  let count = 0;
+  for (let i = 0; i < W * H; i++) {
+    if (WT[i] > 0) WT[i] -= dt;
+    if (F[i] <= 0) continue;
+    count++;
+    if (WT[i] <= 0) F[i] = Math.min(1, F[i] + 0.14 * dt);
+    if (F[i] > 0.55 && Math.random() < spread * dt) {
+      const x = i % W, y = (i / W) | 0;
+      const [ox, oy] = [[1, 0], [-1, 0], [0, 1], [0, -1]][(Math.random() * 4) | 0];
+      const nx = x + ox, ny = y + oy;
+      if (!isSolid(m, nx, ny) && isBurnable(m, nx, ny)) {
+        const j = ny * W + nx;
+        if (F[j] === 0 && WT[j] <= 0) F[j] = 0.12;
+      }
+    }
+  }
+  G.fireCount = count;
+
+  const pending = G.civs.filter(c => c.st < 2).length;
+  const saved = G.civs.filter(c => c.st === 2).length;
+  if (G.players.length && G.players.every(p => p.down)) { G.status = 'lost'; G.msg = 'The whole crew went down'; G.endT = 0; }
+  else if (G.civs.length && G.civs.every(c => c.st === 3)) { G.status = 'lost'; G.msg = 'Nobody made it out'; G.endT = 0; }
+  else if (pending === 0 && count === 0) {
+    G.status = 'won'; G.endT = 0;
+    G.score += Math.max(0, Math.round(300 - G.time * 2)) + saved * 50;
+  }
+}
+
+function snapshot() {
+  let f = '', w = '';
+  if (G.fire) for (let i = 0; i < W * H; i++) {
+    f += String.fromCharCode(48 + Math.ceil(G.fire[i] * 9));
+    w += G.wet[i] > 0 ? '1' : '0';
+  }
+  return {
+    t: 's', st: G.status, lvl: G.lvl, score: G.score, time: Math.round(G.time * 10) / 10, fc: G.fireCount, msg: G.msg || '', endT: Math.round(G.endT * 10) / 10,
+    f, w,
+    p: G.players.map(p => [p.id, p.name, p.ci, Math.round(p.x), Math.round(p.y), Math.round(p.fx * 100) / 100, Math.round(p.fy * 100) / 100,
+      Math.round(p.hp), Math.round(p.water), p.down ? 1 : 0, p.carry, p.spray ? 1 : 0, Math.round(p.rev * 10) / 10]),
+    c: (G.civs || []).map(c => [Math.round(c.x), Math.round(c.y), Math.round(c.hp), c.st])
+  };
+}
+
+// ================= NETWORK / MODES =================
+let mode = null, myId = null, peer = null, conn = null;
+const conns = new Map();
+let view = null;
+const $ = id => document.getElementById(id);
+const setMsg = t => { $('msg').textContent = t; };
+const randCode = () => Array.from({ length: 4 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[(Math.random() * 24) | 0]).join('');
+const getName = () => ($('name').value.trim() || 'Firefighter').slice(0, 12);
+
+function showPanel(id) {
+  for (const p of ['menu', 'lobby']) $(p).classList.toggle('hide', p !== id);
+}
+
+function hostRoom() {
+  if (typeof Peer === 'undefined') return setMsg('Could not load the network library. Check your connection.');
+  mode = 'host'; myId = 'host'; newGame(); addPlayer(myId, getName());
+  const code = randCode();
+  setMsg('Creating room...');
+  peer = new Peer(PREFIX + code);
+  peer.on('open', () => {
+    $('code').textContent = code;
+    showPanel('lobby');
+  });
+  peer.on('error', e => {
+    if (e.type === 'unavailable-id') { peer.destroy(); hostRoom(); return; }
+    setMsg('Network error: ' + e.type);
+    $('lobbyMsg').textContent = 'Network error: ' + e.type;
+  });
+  peer.on('disconnected', () => { try { peer.reconnect(); } catch (_) {} });
+  peer.on('connection', c => {
+    c.on('data', d => {
+      if (!d || typeof d !== 'object') return;
+      if (d.t === 'hello') {
+        if (!addPlayer(c.peer, String(d.name || 'Player'))) { c.send({ t: 'full' }); setTimeout(() => c.close(), 500); return; }
+        conns.set(c.peer, c);
+        c.send({ t: 'welcome', id: c.peer });
+      } else if (d.t === 'in') {
+        const p = G.players.find(p => p.id === c.peer);
+        if (p && d.i) p.in = { dx: +d.i.dx || 0, dy: +d.i.dy || 0, s: !!d.i.s };
+      }
+    });
+    c.on('close', () => { conns.delete(c.peer); removePlayer(c.peer); });
+    c.on('error', () => { conns.delete(c.peer); removePlayer(c.peer); });
+  });
+  startSim();
+  setInterval(() => {
+    if (!conns.size) return;
+    const s = snapshot();
+    for (const c of conns.values()) if (c.open) c.send(s);
+  }, 40);
+}
+
+function joinRoom() {
+  const code = $('joinCode').value.trim().toUpperCase();
+  if (code.length !== 4) return setMsg('Type the 4-letter room code.');
+  if (typeof Peer === 'undefined') return setMsg('Could not load the network library. Check your connection.');
+  mode = 'client';
+  setMsg('Connecting...');
+  peer = new Peer();
+  peer.on('open', () => {
+    conn = peer.connect(PREFIX + code, { reliable: true, serialization: 'json' });
+    conn.on('open', () => conn.send({ t: 'hello', name: getName() }));
+    conn.on('data', d => {
+      if (d.t === 'welcome') { myId = d.id; $('code').textContent = code; $('btnStart').classList.add('hide'); $('lobbySub').textContent = 'Room code:'; showPanel('lobby'); }
+      else if (d.t === 'full') setMsg('That room is full (4 players).');
+      else if (d.t === 's') view = decode(d);
+    });
+    conn.on('close', () => { view = null; showPanel('menu'); setMsg('Disconnected from the host.'); });
+  });
+  peer.on('error', e => setMsg(e.type === 'peer-unavailable' ? 'Room not found. Check the code.' : 'Network error: ' + e.type));
+  let last = '';
+  setInterval(() => {
+    if (!conn || !conn.open) return;
+    const i = readInput('all');
+    const k = JSON.stringify(i);
+    if (k !== last || Math.random() < 0.15) { conn.send({ t: 'in', i }); last = k; }
+  }, 33);
+}
+
+function startLocal(two) {
+  mode = 'local'; newGame();
+  myId = 'p1'; addPlayer('p1', getName());
+  if (two) addPlayer('p2', 'Player 2');
+  showPanel(null);
+  loadLevel(0);
+  startSim();
+}
+
+let simLast = 0;
+function startSim() {
+  simLast = performance.now();
+  setInterval(() => {
+    const now = performance.now();
+    const dt = Math.min(0.05, (now - simLast) / 1000); simLast = now;
+    const two = mode === 'local' && G.players.length > 1;
+    for (const p of G.players) {
+      if (p.id === myId) p.in = readInput(two ? 'p1' : 'all');
+      else if (p.id === 'p2') p.in = readInput('p2');
+    }
+    step(dt);
+    view = decode(snapshot());
+  }, 16);
+}
+
+function decode(s) {
+  const v = { st: s.st, lvl: s.lvl, score: s.score, time: s.time, fc: s.fc, msg: s.msg, endT: s.endT };
+  if (s.f && s.f.length === W * H) {
+    v.fire = new Float32Array(W * H); v.wet = new Uint8Array(W * H);
+    for (let i = 0; i < W * H; i++) { v.fire[i] = (s.f.charCodeAt(i) - 48) / 9; v.wet[i] = s.w.charCodeAt(i) === 49 ? 1 : 0; }
+  }
+  v.players = s.p.map(a => ({ id: a[0], name: a[1], ci: a[2], x: a[3], y: a[4], fx: a[5], fy: a[6], hp: a[7], water: a[8], down: !!a[9], carry: a[10], spray: !!a[11], rev: a[12] }));
+  v.civs = s.c.map(a => ({ x: a[0], y: a[1], hp: a[2], st: a[3] }));
+  return v;
+}
+
+// ================= INPUT =================
+const keys = new Set();
+const SCHEMES = {
+  all: { l: ['KeyA', 'ArrowLeft'], r: ['KeyD', 'ArrowRight'], u: ['KeyW', 'ArrowUp'], d: ['KeyS', 'ArrowDown'], s: ['Space', 'KeyJ', 'Enter'] },
+  p1: { l: ['KeyA'], r: ['KeyD'], u: ['KeyW'], d: ['KeyS'], s: ['Space', 'KeyF'] },
+  p2: { l: ['ArrowLeft'], r: ['ArrowRight'], u: ['ArrowUp'], d: ['ArrowDown'], s: ['Enter', 'Slash', 'ShiftRight', 'Numpad0'] }
+};
+addEventListener('keydown', e => {
+  if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+  keys.add(e.code);
+  if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+  if (e.code === 'KeyR') tryRetry();
+});
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+
+const touch = { dx: 0, dy: 0, s: false };
+function readInput(scheme) {
+  const sc = SCHEMES[scheme];
+  const any = list => list.some(k => keys.has(k));
+  let dx = (any(sc.r) ? 1 : 0) - (any(sc.l) ? 1 : 0);
+  let dy = (any(sc.d) ? 1 : 0) - (any(sc.u) ? 1 : 0);
+  let s = any(sc.s);
+  if (scheme !== 'p2') { dx += touch.dx; dy += touch.dy; s = s || touch.s; }
+  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+  const gp = pads && pads[scheme === 'p2' ? 1 : 0];
+  if (gp) {
+    const ax = gp.axes[0] || 0, ay = gp.axes[1] || 0;
+    if (Math.abs(ax) > 0.2) dx += ax;
+    if (Math.abs(ay) > 0.2) dy += ay;
+    if (gp.buttons[14] && gp.buttons[14].pressed) dx -= 1;
+    if (gp.buttons[15] && gp.buttons[15].pressed) dx += 1;
+    if (gp.buttons[12] && gp.buttons[12].pressed) dy -= 1;
+    if (gp.buttons[13] && gp.buttons[13].pressed) dy += 1;
+    if ((gp.buttons[0] && gp.buttons[0].pressed) || (gp.buttons[7] && gp.buttons[7].pressed)) s = true;
+  }
+  const l = Math.hypot(dx, dy);
+  if (l > 1) { dx /= l; dy /= l; }
+  return { dx: Math.round(dx * 100) / 100, dy: Math.round(dy * 100) / 100, s };
+}
+
+function tryRetry() {
+  if ((mode === 'host' || mode === 'local') && G && G.status === 'lost') loadLevel(G.lvl);
+}
+
+// touch controls
+if (matchMedia('(pointer:coarse)').matches) {
+  $('touch').classList.remove('hide');
+  const stick = $('stick'), knob = $('knob');
+  let sid = null, ox = 0, oy = 0;
+  addEventListener('touchstart', e => {
+    for (const t of e.changedTouches) {
+      if (t.target === $('sprayBtn')) { touch.s = true; continue; }
+      if (sid === null && t.clientX < innerWidth * 0.6 && $('menu').classList.contains('hide') && $('lobby').classList.contains('hide')) {
+        sid = t.identifier; ox = t.clientX; oy = t.clientY;
+        stick.style.display = 'block'; stick.style.left = (ox - 55) + 'px'; stick.style.top = (oy - 55) + 'px';
+        tryRetry();
+      }
+    }
+  }, { passive: true });
+  addEventListener('touchmove', e => {
+    for (const t of e.changedTouches) if (t.identifier === sid) {
+      let dx = (t.clientX - ox) / 45, dy = (t.clientY - oy) / 45;
+      const l = Math.hypot(dx, dy); if (l > 1) { dx /= l; dy /= l; }
+      touch.dx = dx; touch.dy = dy;
+      knob.style.left = (35 + dx * 35) + 'px'; knob.style.top = (35 + dy * 35) + 'px';
+    }
+  }, { passive: true });
+  const end = e => {
+    for (const t of e.changedTouches) {
+      if (t.identifier === sid) { sid = null; touch.dx = touch.dy = 0; stick.style.display = 'none'; knob.style.left = knob.style.top = '35px'; }
+      if (t.target === $('sprayBtn')) touch.s = false;
+    }
+  };
+  addEventListener('touchend', end); addEventListener('touchcancel', end);
+}
+
+// ================= RENDER =================
+const cv = $('c'), ctx = cv.getContext('2d');
+function fit() {
+  const s = Math.min(innerWidth / 960, innerHeight / 640);
+  cv.style.width = (960 * s) + 'px'; cv.style.height = (640 * s) + 'px';
+}
+addEventListener('resize', fit); fit();
+cv.addEventListener('click', tryRetry);
+
+let floorCv = null, floorLvl = -1, scorch = new Float32Array(W * H);
+function buildFloor(lvl) {
+  const m = MAPS[lvl % MAPS.length];
+  floorCv = document.createElement('canvas'); floorCv.width = 960; floorCv.height = 640;
+  const g = floorCv.getContext('2d');
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const c = m[y][x], px = x * T, py = y * T;
+    if (c === '#') {
+      g.fillStyle = '#3b404c'; g.fillRect(px, py, T, T);
+      g.fillStyle = '#4a505e'; g.fillRect(px, py, T, 5);
+      g.fillStyle = '#2a2e37'; g.fillRect(px, py + T - 3, T, 3);
+    } else if (isExit(c)) {
+      g.fillStyle = (x + y) % 2 ? '#2b7a4b' : '#2f8452'; g.fillRect(px, py, T, T);
+    } else {
+      g.fillStyle = (y % 2) ? '#6d5038' : '#684c35'; g.fillRect(px, py, T, T);
+      g.fillStyle = '#5a412d'; g.fillRect(px, py + T - 1, T, 1);
+      g.fillRect(px + ((y * 13) % 3) * 10 + 4, py, 1, T);
+    }
+  }
+  // exit label
+  let ex = 0, ey = 0, en = 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (isExit(m[y][x])) { ex += x; ey += y; en++; }
+  if (en) {
+    g.fillStyle = '#ffffffcc'; g.font = 'bold 18px system-ui'; g.textAlign = 'center';
+    g.fillText('EXIT', (ex / en) * T + 16, (ey / en) * T + 22);
+  }
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (m[y][x] === 'H') {
+    const cx = x * T + 16, cy = y * T + 16;
+    g.fillStyle = '#00000055'; g.beginPath(); g.arc(cx + 2, cy + 3, 11, 0, 7); g.fill();
+    g.fillStyle = '#d62d2d'; g.beginPath(); g.arc(cx, cy, 11, 0, 7); g.fill();
+    g.fillStyle = '#ff6b6b'; g.beginPath(); g.arc(cx - 3, cy - 3, 5, 0, 7); g.fill();
+    g.fillStyle = '#ddd'; g.fillRect(cx - 14, cy - 3, 28, 6);
+    g.strokeStyle = '#4da3ff55'; g.lineWidth = 2; g.setLineDash([4, 4]); g.beginPath(); g.arc(cx, cy, 44, 0, 7); g.stroke(); g.setLineDash([]);
+  }
+  floorLvl = lvl; scorch = new Float32Array(W * H);
+}
+
+const glow = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 96;
+  const g = c.getContext('2d'); const gr = g.createRadialGradient(48, 48, 0, 48, 48, 48);
+  gr.addColorStop(0, 'rgba(255,150,40,0.55)'); gr.addColorStop(1, 'rgba(255,80,0,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 96, 96); return c;
+})();
+
+const drops = [], smoke = [];
+const disp = new Map();
+let lastFrame = performance.now();
+
+function drawPerson(x, y, hp, t, carried) {
+  ctx.fillStyle = '#00000055'; ctx.beginPath(); ctx.ellipse(x, y + 9, 9, 4, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#8e5bd6'; ctx.beginPath(); ctx.arc(x, y + 2, 8, 0, 7); ctx.fill();
+  ctx.fillStyle = '#f1c27d'; ctx.beginPath(); ctx.arc(x, y - 6, 6, 0, 7); ctx.fill();
+  ctx.fillStyle = '#3a2a1a'; ctx.beginPath(); ctx.arc(x, y - 8, 5, Math.PI, 0); ctx.fill();
+  if (!carried) {
+    const b = Math.sin(t * 6) * 3;
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x, y - 26 + b, 8, 0, 7); ctx.fill();
+    ctx.fillStyle = '#e33'; ctx.font = 'bold 13px system-ui'; ctx.textAlign = 'center'; ctx.fillText('!', x, y - 21 + b);
+  }
+  bar(x - 12, y + 13, 24, 3, hp / 100, hp > 40 ? '#5ee07a' : '#ff5a5a');
+}
+function bar(x, y, w, h, v, col) {
+  ctx.fillStyle = '#000a'; ctx.fillRect(x - 1, y - 1, w + 2, h + 2);
+  ctx.fillStyle = col; ctx.fillRect(x, y, w * Math.max(0, Math.min(1, v)), h);
+}
+
+function render() {
+  const now = performance.now(), t = now / 1000;
+  const dt = Math.min(0.05, (now - lastFrame) / 1000); lastFrame = now;
+  requestAnimationFrame(render);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  // lobby list
+  if (view && view.st === 'lobby') updateLobby(view);
+  else if (view && !$('lobby').classList.contains('hide')) showPanel(null);
+
+  if (!view || !view.fire) {
+    ctx.fillStyle = '#14161c'; ctx.fillRect(0, 0, 960, 640);
+    for (let i = 0; i < 40; i++) {
+      const x = (i * 97) % 960, y = 640 - ((t * 60 + i * 53) % 700);
+      ctx.fillStyle = `rgba(255,${100 + (i * 7) % 100},30,0.15)`; ctx.beginPath(); ctx.arc(x, y, 20 + (i % 5) * 6, 0, 7); ctx.fill();
+    }
+    return;
+  }
+  if (floorLvl !== view.lvl) buildFloor(view.lvl);
+  ctx.drawImage(floorCv, 0, 0);
+
+  const F = view.fire;
+  for (let i = 0; i < W * H; i++) {
+    if (F[i] > scorch[i]) scorch[i] = F[i];
+    const x = (i % W) * T, y = ((i / W) | 0) * T;
+    if (scorch[i] > 0) { ctx.fillStyle = `rgba(20,12,8,${0.45 * scorch[i]})`; ctx.fillRect(x, y, T, T); }
+    if (view.wet[i]) { ctx.fillStyle = 'rgba(90,170,255,0.16)'; ctx.fillRect(x, y, T, T); }
+  }
+
+  // people waiting
+  for (const c of view.civs) if (c.st === 0) drawPerson(c.x, c.y, c.hp, t, false);
+
+  // players (smoothed)
+  for (const p of view.players) {
+    let d = disp.get(p.id);
+    if (!d) { d = { x: p.x, y: p.y }; disp.set(p.id, d); }
+    const k = mode === 'client' ? Math.min(1, dt * 18) : 1;
+    if (Math.hypot(p.x - d.x, p.y - d.y) > 80) { d.x = p.x; d.y = p.y; }
+    d.x += (p.x - d.x) * k; d.y += (p.y - d.y) * k;
+    p.dx = d.x; p.dy = d.y;
+    if (p.spray) for (let n = 0; n < 4; n++) {
+      const a = Math.atan2(p.fy, p.fx) + (Math.random() - 0.5) * 0.45, sp = 260 + Math.random() * 120;
+      drops.push({ x: d.x + p.fx * 16, y: d.y + p.fy * 16, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.42 });
+    }
+  }
+  for (const p of view.players) {
+    const x = p.dx, y = p.dy, col = COLORS[p.ci];
+    ctx.fillStyle = '#00000066'; ctx.beginPath(); ctx.ellipse(x, y + 11, 12, 5, 0, 0, 7); ctx.fill();
+    if (p.down) {
+      ctx.fillStyle = '#666'; ctx.beginPath(); ctx.arc(x, y, 12, 0, 7); ctx.fill();
+      ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x - 6, y - 6); ctx.lineTo(x + 6, y + 6); ctx.moveTo(x + 6, y - 6); ctx.lineTo(x - 6, y + 6); ctx.stroke();
+      ctx.strokeStyle = '#5ee07a'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(x, y, 18, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (p.rev / 2.5)); ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 11px system-ui'; ctx.textAlign = 'center'; ctx.fillText('HELP ME UP', x, y - 22);
+      continue;
+    }
+    // hose nozzle
+    ctx.strokeStyle = '#cfd6e0'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + p.fx * 19, y + p.fy * 19); ctx.stroke();
+    // body + helmet
+    ctx.fillStyle = '#2b2b2b'; ctx.beginPath(); ctx.arc(x, y, 13, 0, 7); ctx.fill();
+    ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, 11, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ffffff55'; ctx.beginPath(); ctx.arc(x - 3, y - 4, 4, 0, 7); ctx.fill();
+    ctx.fillStyle = '#222'; ctx.fillRect(x - 6, y - 1, 12, 3);
+    if (p.carry >= 0 && view.civs[p.carry]) drawPerson(x, y - 10, view.civs[p.carry].hp, t, true);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 12px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText(p.name, x, y - (p.carry >= 0 ? 34 : 22));
+    bar(x - 14, y + 16, 28, 3, p.hp / 100, p.hp > 40 ? '#5ee07a' : '#ff5a5a');
+    bar(x - 14, y + 21, 28, 3, p.water / 100, '#4da3ff');
+  }
+
+  // water drops
+  ctx.fillStyle = '#9fd4ff';
+  for (let i = drops.length - 1; i >= 0; i--) {
+    const d = drops[i];
+    d.x += d.vx * dt; d.y += d.vy * dt; d.life -= dt;
+    const tx = Math.floor(d.x / T), ty = Math.floor(d.y / T);
+    if (d.life <= 0 || isSolid(MAPS[view.lvl % MAPS.length], tx, ty)) { drops.splice(i, 1); continue; }
+    ctx.globalAlpha = Math.min(1, d.life * 3); ctx.fillRect(d.x - 2, d.y - 2, 4, 4);
+  }
+  ctx.globalAlpha = 1;
+
+  // fire
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < W * H; i++) {
+    const f = F[i]; if (f <= 0) continue;
+    const cx = (i % W) * T + 16, cy = ((i / W) | 0) * T + 16;
+    ctx.globalAlpha = 0.5 + 0.5 * f;
+    ctx.drawImage(glow, cx - 40, cy - 44, 80, 80);
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  for (let i = 0; i < W * H; i++) {
+    const f = F[i]; if (f <= 0) continue;
+    const cx = (i % W) * T + 16, cy = ((i / W) | 0) * T + 16;
+    for (let k = 0; k < 3; k++) {
+      const ox = (k - 1) * 8 + Math.sin(t * 7 + i + k * 2) * 2;
+      const h = (8 + 16 * f) * (0.8 + 0.25 * Math.sin(t * 12 + i * 3.1 + k * 1.7)) * (k === 1 ? 1.25 : 1);
+      const wdt = 4 + 4 * f;
+      flame(cx + ox, cy + 12, wdt, h, '#ff4d1a');
+      flame(cx + ox, cy + 12, wdt * 0.6, h * 0.65, '#ffb52e');
+      flame(cx + ox, cy + 12, wdt * 0.3, h * 0.35, '#fff3a0');
+    }
+    if (Math.random() < 0.025 * f) smoke.push({ x: cx + (Math.random() - 0.5) * 16, y: cy - 10, r: 6, life: 1.6 });
+  }
+  for (let i = smoke.length - 1; i >= 0; i--) {
+    const s = smoke[i]; s.life -= dt; s.y -= 22 * dt; s.r += 10 * dt; s.x += Math.sin(t + i) * 0.3;
+    if (s.life <= 0) { smoke.splice(i, 1); continue; }
+    ctx.fillStyle = `rgba(40,40,45,${0.28 * s.life / 1.6})`; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 7); ctx.fill();
+  }
+  if (smoke.length > 400) smoke.splice(0, smoke.length - 400);
+
+  // HUD
+  const total = view.civs.length, saved = view.civs.filter(c => c.st === 2).length, lost = view.civs.filter(c => c.st === 3).length;
+  ctx.fillStyle = '#000000aa'; ctx.fillRect(0, 0, 960, 30);
+  ctx.font = 'bold 15px system-ui'; ctx.textAlign = 'left'; ctx.fillStyle = '#fff';
+  const mm = Math.floor(view.time / 60), ss = String(Math.floor(view.time % 60)).padStart(2, '0');
+  ctx.fillText(`LEVEL ${view.lvl + 1}`, 12, 20);
+  ctx.fillStyle = '#ffb86b'; ctx.fillText(`Fires: ${view.fc}`, 110, 20);
+  ctx.fillStyle = '#5ee07a'; ctx.fillText(`Rescued: ${saved}/${total}`, 220, 20);
+  if (lost) { ctx.fillStyle = '#ff5a5a'; ctx.fillText(`Lost: ${lost}`, 360, 20); }
+  ctx.fillStyle = '#fff'; ctx.fillText(`Time ${mm}:${ss}`, 450, 20);
+  ctx.textAlign = 'right'; ctx.fillStyle = '#ffd23f'; ctx.fillText(`Score ${view.score}`, 948, 20);
+
+  if (view.st === 'won' || view.st === 'lost') {
+    ctx.fillStyle = '#000000b0'; ctx.fillRect(0, 0, 960, 640);
+    ctx.textAlign = 'center';
+    if (view.st === 'won') {
+      ctx.fillStyle = '#5ee07a'; ctx.font = 'bold 54px system-ui'; ctx.fillText('BUILDING CLEARED!', 480, 270);
+      ctx.fillStyle = '#fff'; ctx.font = '22px system-ui';
+      ctx.fillText(`Rescued ${saved} of ${total}   ·   Time ${mm}:${ss}   ·   Score ${view.score}`, 480, 320);
+      ctx.fillStyle = '#aaa'; ctx.fillText(`Next building in ${Math.max(0, Math.ceil(5 - view.endT))}...`, 480, 365);
+    } else {
+      ctx.fillStyle = '#ff5a5a'; ctx.font = 'bold 54px system-ui'; ctx.fillText('MISSION FAILED', 480, 270);
+      ctx.fillStyle = '#fff'; ctx.font = '22px system-ui'; ctx.fillText(view.msg || '', 480, 320);
+      ctx.fillStyle = '#aaa';
+      ctx.fillText(mode === 'client' ? 'Waiting for the host to retry...' : 'Press R or click to try again', 480, 365);
+    }
+  }
+}
+function flame(x, y, w, h, col) {
+  ctx.fillStyle = col; ctx.beginPath();
+  ctx.moveTo(x - w, y);
+  ctx.quadraticCurveTo(x - w, y - h * 0.55, x, y - h);
+  ctx.quadraticCurveTo(x + w, y - h * 0.55, x + w, y);
+  ctx.closePath(); ctx.fill();
+}
+
+let lobbyKey = '';
+function updateLobby(v) {
+  const k = v.players.map(p => p.name + p.ci).join('|');
+  if (k === lobbyKey) return; lobbyKey = k;
+  $('plist').innerHTML = '';
+  for (const p of v.players) {
+    const li = document.createElement('li');
+    const dot = document.createElement('i'); dot.style.background = COLORS[p.ci];
+    li.appendChild(dot); li.appendChild(document.createTextNode(p.name + (p.id === myId ? ' (you)' : '')));
+    $('plist').appendChild(li);
+  }
+  $('lobbyMsg').textContent = mode === 'host'
+    ? `${v.players.length}/4 players. Start when everyone is in (friends can also join mid-game).`
+    : 'Waiting for the host to start...';
+}
+
+// ================= MENU =================
+$('name').value = localStorage.getItem('fc-name') || '';
+$('name').addEventListener('change', () => localStorage.setItem('fc-name', $('name').value));
+$('btnHost').onclick = () => { localStorage.setItem('fc-name', $('name').value); hostRoom(); };
+$('btnJoin').onclick = () => { localStorage.setItem('fc-name', $('name').value); joinRoom(); };
+$('joinCode').addEventListener('keydown', e => { if (e.key === 'Enter') joinRoom(); });
+$('btnSolo').onclick = () => startLocal(false);
+$('btnLocal2').onclick = () => startLocal(true);
+$('btnStart').onclick = () => { if (mode === 'host' && G.status === 'lobby') { loadLevel(0); showPanel(null); } };
+const qc = new URLSearchParams(location.search).get('room');
+if (qc) $('joinCode').value = qc.toUpperCase();
+
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
