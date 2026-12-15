@@ -77,6 +77,11 @@
 const T = 32, W = 30, H = 20;
 const COLORS = ['#ff5a5a', '#4da3ff', '#ffd23f', '#5ee07a'];
 const PREFIX = 'firecrew-game-v1-';
+const PEER_OPTS = { debug: 1, config: { iceServers: [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+  { urls: 'stun:openrelay.metered.ca:80' },
+  { urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp'], username: 'openrelayproject', credential: 'openrelayproject' }
+] } };
 
 // # wall  . floor  E exit  S spawn (inside exit)  H hydrant  C person  F fire start
 const RAW_MAPS = [
@@ -351,7 +356,7 @@ function hostRoom() {
   mode = 'host'; myId = 'host'; newGame(); addPlayer(myId, getName());
   const code = randCode();
   setMsg('Creating room...');
-  peer = new Peer(PREFIX + code);
+  peer = new Peer(PREFIX + code, PEER_OPTS);
   peer.on('open', () => {
     $('code').textContent = code;
     showPanel('lobby');
@@ -391,7 +396,7 @@ function joinRoom() {
   if (typeof Peer === 'undefined') return setMsg('Could not load the network library. Check your connection.');
   mode = 'client';
   setMsg('Connecting...');
-  peer = new Peer();
+  peer = new Peer(PEER_OPTS);
   peer.on('open', () => {
     conn = peer.connect(PREFIX + code, { reliable: true, serialization: 'json' });
     conn.on('open', () => conn.send({ t: 'hello', name: getName() }));
