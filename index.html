@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>Fire Crew - 4 player firefighting co-op</title>
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <style>
   *{box-sizing:border-box}
   html,body{margin:0;height:100%;background:#14161c;color:#eee;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden}
@@ -340,7 +341,6 @@ function snapshot() {
 
 // ================= NETWORK / MODES =================
 let mode = null, myId = null, peer = null, conn = null;
-const conns = new Map();
 let view = null;
 const $ = id => document.getElementById(id);
 const setMsg = t => { $('msg').textContent = t; };
@@ -351,69 +351,142 @@ function showPanel(id) {
   for (const p of ['menu', 'lobby']) $(p).classList.toggle('hide', p !== id);
 }
 
-function hostRoom() {
-  if (typeof Peer === 'undefined') return setMsg('Could not load the network library. Check your connection.');
-  mode = 'host'; myId = 'host'; newGame(); addPlayer(myId, getName());
-  const code = randCode();
+// Two transports: direct WebRTC (PeerJS) first, and a relay through a public MQTT broker
+// when the direct link cannot open (strict routers / firewalls).
+const MQTT_URL = 'wss://broker.hivemq.com:8884/mqtt';
+const topicOf = (code, dir) => 'firecrew/v1/' + code + '/' + dir;
+const links = new Map(); // client id -> { kind: 'peer'|'mqtt', send, seen }
+let mq = null;
+
+function onClientMsg(id, d, link) {
+  if (!d || typeof d !== 'object') return;
+  link.seen = performance.now();
+  if (d.t === 'hello') {
+    if (G.players.some(p => p.id === id)) { link.send({ t: 'welcome', id }); return; }
+    if (!addPlayer(id, String(d.name || 'Player'))) { link.send({ t: 'full' }); return; }
+    links.set(id, link);
+    link.send({ t: 'welcome', id });
+  } else if (d.t === 'in') {
+    const p = G.players.find(p => p.id === id);
+    if (p && d.i) p.in = { dx: +d.i.dx || 0, dy: +d.i.dy || 0, s: !!d.i.s };
+  } else if (d.t === 'bye') dropClient(id);
+}
+function dropClient(id) { links.delete(id); removePlayer(id); }
+
+function hostRoom(code) {
+  if (typeof Peer === 'undefined' && typeof mqtt === 'undefined') return setMsg('Could not load the network libraries. Check your connection.');
+  if (!code) { mode = 'host'; myId = 'host'; newGame(); addPlayer(myId, getName()); code = randCode(); }
   setMsg('Creating room...');
-  peer = new Peer(PREFIX + code, PEER_OPTS);
-  peer.on('open', () => {
-    $('code').textContent = code;
-    showPanel('lobby');
-  });
-  peer.on('error', e => {
-    if (e.type === 'unavailable-id') { peer.destroy(); hostRoom(); return; }
-    setMsg('Network error: ' + e.type);
-    $('lobbyMsg').textContent = 'Network error: ' + e.type;
-  });
-  peer.on('disconnected', () => { try { peer.reconnect(); } catch (_) {} });
-  peer.on('connection', c => {
-    c.on('data', d => {
-      if (!d || typeof d !== 'object') return;
-      if (d.t === 'hello') {
-        if (!addPlayer(c.peer, String(d.name || 'Player'))) { c.send({ t: 'full' }); setTimeout(() => c.close(), 500); return; }
-        conns.set(c.peer, c);
-        c.send({ t: 'welcome', id: c.peer });
-      } else if (d.t === 'in') {
-        const p = G.players.find(p => p.id === c.peer);
-        if (p && d.i) p.in = { dx: +d.i.dx || 0, dy: +d.i.dy || 0, s: !!d.i.s };
-      }
+  let shown = false;
+  const ready = () => { if (shown) return; shown = true; $('code').textContent = code; showPanel('lobby'); };
+
+  if (typeof mqtt !== 'undefined') {
+    mq = mqtt.connect(MQTT_URL, { reconnectPeriod: 2000 });
+    mq.on('connect', () => { mq.subscribe(topicOf(code, 'up')); ready(); });
+    mq.on('message', (t, m) => {
+      let d; try { d = JSON.parse(m.toString()); } catch (_) { return; }
+      if (!d.from) return;
+      const id = 'm-' + String(d.from).slice(0, 16);
+      let link = links.get(id);
+      if (!link) link = { kind: 'mqtt', send: o => mq.publish(topicOf(code, 'down'), JSON.stringify(Object.assign({ to: id }, o))) };
+      onClientMsg(id, d, link);
     });
-    c.on('close', () => { conns.delete(c.peer); removePlayer(c.peer); });
-    c.on('error', () => { conns.delete(c.peer); removePlayer(c.peer); });
-  });
+  }
+  if (typeof Peer !== 'undefined') {
+    peer = new Peer(PREFIX + code, PEER_OPTS);
+    peer.on('open', ready);
+    peer.on('error', e => {
+      if (e.type === 'unavailable-id' && !shown) { peer.destroy(); if (mq) mq.end(true); hostRoom(randCode()); }
+    });
+    peer.on('disconnected', () => { try { peer.reconnect(); } catch (_) {} });
+    peer.on('connection', c => {
+      const link = { kind: 'peer', send: o => { if (c.open) c.send(o); } };
+      c.on('data', d => onClientMsg(c.peer, d, link));
+      c.on('close', () => dropClient(c.peer));
+      c.on('error', () => dropClient(c.peer));
+    });
+  }
   startSim();
   setInterval(() => {
-    if (!conns.size) return;
+    if (!links.size) return;
     const s = snapshot();
-    for (const c of conns.values()) if (c.open) c.send(s);
-  }, 40);
+    let viaMqtt = false;
+    for (const [id, l] of links) {
+      if (l.kind === 'peer') l.send(s);
+      else {
+        viaMqtt = true;
+        if (performance.now() - l.seen > 8000) dropClient(id);
+      }
+    }
+    if (viaMqtt && mq && mq.connected) mq.publish(topicOf(code, 'down'), JSON.stringify(s));
+  }, 50);
 }
 
 function joinRoom() {
   const code = $('joinCode').value.trim().toUpperCase();
   if (code.length !== 4) return setMsg('Type the 4-letter room code.');
-  if (typeof Peer === 'undefined') return setMsg('Could not load the network library. Check your connection.');
+  if (typeof Peer === 'undefined' && typeof mqtt === 'undefined') return setMsg('Could not load the network libraries. Check your connection.');
   mode = 'client';
   setMsg('Connecting...');
-  peer = new Peer(PEER_OPTS);
-  peer.on('open', () => {
-    conn = peer.connect(PREFIX + code, { reliable: true, serialization: 'json' });
-    conn.on('open', () => conn.send({ t: 'hello', name: getName() }));
-    conn.on('data', d => {
-      if (d.t === 'welcome') { myId = d.id; $('code').textContent = code; $('btnStart').classList.add('hide'); $('lobbySub').textContent = 'Room code:'; showPanel('lobby'); }
-      else if (d.t === 'full') setMsg('That room is full (4 players).');
-      else if (d.t === 's') view = decode(d);
+  const cid = Math.random().toString(36).slice(2, 12);
+  let transport = null, send = null, lastState = 0, welcomed = false;
+
+  const onData = d => {
+    if (!d || typeof d !== 'object') return;
+    if (d.t === 'welcome') {
+      if (welcomed) return;
+      welcomed = true; myId = d.id; lastState = performance.now();
+      $('code').textContent = code; $('btnStart').classList.add('hide'); $('lobbySub').textContent = 'Room code:'; showPanel('lobby');
+    } else if (d.t === 'full') setMsg('That room is full (4 players).');
+    else if (d.t === 's') { lastState = performance.now(); view = decode(d); }
+  };
+  const useMqtt = () => {
+    if (transport || !mq) return;
+    transport = 'mqtt';
+    if (peer) try { peer.destroy(); } catch (_) {}
+    send = o => mq.publish(topicOf(code, 'up'), JSON.stringify(Object.assign({ from: cid }, o)));
+    const hello = () => { if (!welcomed) send({ t: 'hello', name: getName() }); };
+    if (mq.connected) hello(); else mq.once('connect', hello);
+    setTimeout(hello, 2500);
+    setTimeout(() => { if (!welcomed) { setMsg('Room not found. Check the code.'); } }, 9000);
+  };
+
+  if (typeof mqtt !== 'undefined') {
+    mq = mqtt.connect(MQTT_URL, { reconnectPeriod: 2000 });
+    mq.on('connect', () => mq.subscribe(topicOf(code, 'down')));
+    mq.on('message', (t, m) => {
+      if (transport !== 'mqtt') return;
+      let d; try { d = JSON.parse(m.toString()); } catch (_) { return; }
+      if (d.to && d.to !== 'm-' + cid) return;
+      onData(d);
     });
-    conn.on('close', () => { view = null; showPanel('menu'); setMsg('Disconnected from the host.'); });
-  });
-  peer.on('error', e => setMsg(e.type === 'peer-unavailable' ? 'Room not found. Check the code.' : 'Network error: ' + e.type));
+    addEventListener('pagehide', () => { if (transport === 'mqtt') send({ t: 'bye' }); });
+  }
+  if (typeof Peer !== 'undefined') {
+    peer = new Peer(PEER_OPTS);
+    peer.on('open', () => {
+      conn = peer.connect(PREFIX + code, { reliable: true, serialization: 'json' });
+      conn.on('open', () => {
+        if (transport) { conn.close(); return; }
+        transport = 'peer';
+        if (mq) mq.end(true);
+        send = o => conn.send(o);
+        send({ t: 'hello', name: getName() });
+      });
+      conn.on('data', d => { if (transport === 'peer') onData(d); });
+      conn.on('close', () => { if (transport === 'peer') { view = null; showPanel('menu'); setMsg('Disconnected from the host.'); } });
+    });
+    peer.on('error', () => useMqtt());
+  }
+  setTimeout(useMqtt, typeof Peer === 'undefined' ? 0 : 5000);
+
   let last = '';
   setInterval(() => {
-    if (!conn || !conn.open) return;
+    if (!welcomed || !send) return;
+    if (performance.now() - lastState > 10000) { welcomed = false; view = null; showPanel('menu'); setMsg('Lost connection to the host.'); return; }
     const i = readInput('all');
     const k = JSON.stringify(i);
-    if (k !== last || Math.random() < 0.15) { conn.send({ t: 'in', i }); last = k; }
+    if (k !== last || Math.random() < (transport === 'mqtt' ? 0.08 : 0.15)) { send({ t: 'in', i }); last = k; }
   }, 33);
 }
 
@@ -769,7 +842,7 @@ function updateLobby(v) {
 // ================= MENU =================
 $('name').value = localStorage.getItem('fc-name') || '';
 $('name').addEventListener('change', () => localStorage.setItem('fc-name', $('name').value));
-$('btnHost').onclick = () => { localStorage.setItem('fc-name', $('name').value); hostRoom(); };
+$('btnHost').onclick = () => { localStorage.setItem('fc-name', $('name').value); hostRoom(null); };
 $('btnJoin').onclick = () => { localStorage.setItem('fc-name', $('name').value); joinRoom(); };
 $('joinCode').addEventListener('keydown', e => { if (e.key === 'Enter') joinRoom(); });
 $('btnSolo').onclick = () => startLocal(false);
